@@ -18,6 +18,9 @@
  * - Compaction recovery (compaction-recovery.ts): a response the context-compression proxy failed with
  *   `preflight_compress_failed` is not failed over; it is hidden, the session is compacted once the run settles, and the
  *   turn continues (once per prompt; a failed compaction or a second such failure stops with an error).
+ *   Backstop: after a turn whose reported context usage is past Pi's compaction threshold (contextWindow - reserveTokens),
+ *   the session is compacted and the turn continues the same way, sharing the once-per-prompt limit. A context-compression
+ *   extension may cancel Pi's automatic compaction even for providers it never sees; manual compaction still runs.
  * - Learning: on each new prompt Jev also judges in hindsight whether the previous task got the
  *   right tier (the user complained, or it was far easier than its tier). Confident verdicts are
  *   stored as corrections that calibrate later ratings; a complaint also lifts the follow-up.
@@ -73,9 +76,13 @@ import {
 	COMPACTION_CONTINUE_MESSAGE_TYPE,
 	COMPACTION_RECOVERY_ENTRY_TYPE,
 	type CompactionRecoveryEntryData,
+	backstopCompactionFailedError,
 	compactionFailedError,
+	CONTINUE_AFTER_BACKSTOP_COMPACTION_PROMPT,
 	CONTINUE_AFTER_COMPACTION_PROMPT,
+	decideCompactionBackstop,
 	decideCompactionRecovery,
+	readCompactionThresholdSettings,
 } from "./compaction-recovery.ts";
 import {
 	correctedTierFromFit,
@@ -148,6 +155,8 @@ interface RouterMemory {
 	compactionRecoveriesThisPrompt: number;
 	/** Set at the settle boundary of a compression failure; the compaction runs once the run has settled. */
 	isCompactionRecoveryPending: boolean;
+	/** Set while the backstop's compaction runs, from its start until its onComplete or onError. */
+	isCompactionBackstopRunning: boolean;
 }
 
 function usableModels(memory: RouterMemory, ctx: ExtensionContext): Model<Api>[] {
@@ -607,20 +616,44 @@ function runPendingCompactionRecovery(pi: ExtensionAPI, wasAborted: boolean, mem
 		return;
 	}
 
+	compactThenContinue(pi, ctx, compactionFailedError, CONTINUE_AFTER_COMPACTION_PROMPT, () => {});
+}
+
+function compactThenContinue(
+	pi: ExtensionAPI,
+	ctx: ExtensionContext,
+	failureReason: (error: Error) => string,
+	continuePrompt: string,
+	onFinished: () => void,
+): void {
 	let callbackStarted = false;
+	let isFinished = false;
+	const finish = () => {
+		if (isFinished) return;
+		isFinished = true;
+		onFinished();
+	};
 	const onComplete = () => {
 		callbackStarted = true;
-		pi.appendEntry<CompactionRecoveryEntryData>(COMPACTION_RECOVERY_ENTRY_TYPE, { status: "continued" });
-		pi.sendMessage(
-			{ customType: COMPACTION_CONTINUE_MESSAGE_TYPE, content: CONTINUE_AFTER_COMPACTION_PROMPT, display: true },
-			{ triggerTurn: true },
-		);
+		try {
+			pi.appendEntry<CompactionRecoveryEntryData>(COMPACTION_RECOVERY_ENTRY_TYPE, { status: "continued" });
+			pi.sendMessage(
+				{ customType: COMPACTION_CONTINUE_MESSAGE_TYPE, content: continuePrompt, display: true },
+				{ triggerTurn: true },
+			);
+		} finally {
+			finish();
+		}
 	};
 	const onError = (error: Error) => {
 		callbackStarted = true;
-		const reason = compactionFailedError(error);
-		pi.appendEntry<CompactionRecoveryEntryData>(COMPACTION_RECOVERY_ENTRY_TYPE, { status: "failed", reason });
-		if (ctx.hasUI) ctx.ui.notify(reason, "error");
+		try {
+			const reason = failureReason(error);
+			pi.appendEntry<CompactionRecoveryEntryData>(COMPACTION_RECOVERY_ENTRY_TYPE, { status: "failed", reason });
+			if (ctx.hasUI) ctx.ui.notify(reason, "error");
+		} finally {
+			finish();
+		}
 	};
 	try {
 		ctx.compact({ onComplete, onError });
@@ -628,6 +661,27 @@ function runPendingCompactionRecovery(pi: ExtensionAPI, wasAborted: boolean, mem
 		if (callbackStarted) throw error;
 		onError(error instanceof Error ? error : new Error(String(error)));
 	}
+}
+
+function startCompactionBackstop(pi: ExtensionAPI, event: TurnEndEvent, memory: RouterMemory, ctx: ExtensionContext): boolean {
+	if (event.outcome !== "completed" || event.toolResults.length === 0) return false;
+	const settings = readCompactionThresholdSettings(pi.getSettings(), ctx.model ? modelKey(ctx.model) : undefined);
+	const decision = decideCompactionBackstop({
+		usage: ctx.getContextUsage(),
+		settings,
+		recoveriesThisPrompt: memory.compactionRecoveriesThisPrompt,
+		isRecoveryRunning: memory.isCompactionBackstopRunning || memory.isCompactionRecoveryPending,
+	});
+	if (decision.kind !== "compact") return false;
+
+	memory.compactionRecoveriesThisPrompt++;
+	memory.isCompactionBackstopRunning = true;
+	if (ctx.hasUI) ctx.ui.notify(decision.notice, "warning");
+	pi.appendEntry<CompactionRecoveryEntryData>(COMPACTION_RECOVERY_ENTRY_TYPE, { status: "compacting" });
+	compactThenContinue(pi, ctx, backstopCompactionFailedError, CONTINUE_AFTER_BACKSTOP_COMPACTION_PROMPT, () => {
+		memory.isCompactionBackstopRunning = false;
+	});
+	return true;
 }
 
 function runCommandWith(pi: ExtensionAPI): RunCommand {
@@ -781,6 +835,7 @@ export default function (pi: ExtensionAPI) {
 		hasSentDesignerNote: false,
 		compactionRecoveriesThisPrompt: 0,
 		isCompactionRecoveryPending: false,
+		isCompactionBackstopRunning: false,
 	};
 
 	pi.registerVirtualModel<AutoRouteState>({
@@ -825,7 +880,8 @@ export default function (pi: ExtensionAPI) {
 	});
 	pi.on("agent_settled", (event, ctx) => runPendingCompactionRecovery(pi, event.aborted === true, memory, ctx));
 	pi.on("tool_call", (event, ctx) => (IMPLEMENTER_BLOCKED_TOOLS.has(event.toolName) ? blockImplementerDetours(event.toolName, ctx) : undefined));
-	pi.on("turn_end", (event, ctx) => sendDesignerNote(event, memory, ctx));
+	// A turn aborted for compaction gets no designer note; the next turn sends it.
+	pi.on("turn_end", (event, ctx) => (startCompactionBackstop(pi, event, memory, ctx) ? undefined : sendDesignerNote(event, memory, ctx)));
 	registerHandoffTools(pi);
 
 	// Runs after every session_start handler, so pi-jev has already set its status.

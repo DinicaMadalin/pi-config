@@ -2,12 +2,17 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import type { AssistantMessage } from "@earendil-works/pi-ai";
 import {
+	backstopCompactionFailedError,
 	COMPACTION_RECOVERY_ENTRY_TYPE,
 	compactionFailedError,
+	type CompactionBackstopInput,
+	DEFAULT_COMPACTION_RESERVE_TOKENS,
+	decideCompactionBackstop,
 	decideCompactionRecovery,
 	isCompressionFailure,
 	MAX_COMPACTION_RECOVERIES_PER_PROMPT,
 	readCompactionRecoveryEntry,
+	readCompactionThresholdSettings,
 } from "./compaction-recovery.ts";
 
 const PROXY_503 =
@@ -97,4 +102,108 @@ test("anything else is not a recovery entry", () => {
 	assert.equal(readCompactionRecoveryEntry(null), undefined);
 	assert.equal(readCompactionRecoveryEntry("compacting"), undefined);
 	assert.equal(readCompactionRecoveryEntry([]), undefined);
+});
+
+const GEMINI_WINDOW = 512_000;
+const PI_THRESHOLD = GEMINI_WINDOW - DEFAULT_COMPACTION_RESERVE_TOKENS;
+
+function backstopInput(tokens: number | null, overrides: Partial<CompactionBackstopInput> = {}): CompactionBackstopInput {
+	return {
+		usage: { tokens, contextWindow: GEMINI_WINDOW },
+		settings: { isAutoCompactionEnabled: true, reserveTokens: DEFAULT_COMPACTION_RESERVE_TOKENS },
+		recoveriesThisPrompt: 0,
+		isRecoveryRunning: false,
+		...overrides,
+	};
+}
+
+test("the backstop compacts only past Pi's own threshold of contextWindow - reserveTokens", () => {
+	assert.equal(PI_THRESHOLD, 495_616);
+	assert.deepEqual(decideCompactionBackstop(backstopInput(PI_THRESHOLD)), { kind: "below-threshold" });
+	assert.deepEqual(decideCompactionBackstop(backstopInput(100_000)), { kind: "below-threshold" });
+	assert.deepEqual(decideCompactionBackstop(backstopInput(PI_THRESHOLD + 1)), {
+		kind: "compact",
+		notice: "Auto model: the context holds 495617 of 512000 tokens, past the compaction threshold of 495616; compacting the session, then continuing",
+	});
+});
+
+test("a fractional token count past the threshold compacts", () => {
+	assert.deepEqual(decideCompactionBackstop(backstopInput(495_616.5)), {
+		kind: "compact",
+		notice: "Auto model: the context holds 495617 of 512000 tokens, past the compaction threshold of 495616; compacting the session, then continuing",
+	});
+});
+
+test("the backstop honours the configured reserve", () => {
+	const settings = { isAutoCompactionEnabled: true, reserveTokens: 100_000 };
+	assert.deepEqual(decideCompactionBackstop(backstopInput(412_000, { settings })), { kind: "below-threshold" });
+	assert.equal(decideCompactionBackstop(backstopInput(412_001, { settings })).kind, "compact");
+});
+
+test("without a usage reading or a window the backstop does nothing", () => {
+	assert.deepEqual(decideCompactionBackstop(backstopInput(null)), { kind: "no-usage" });
+	assert.deepEqual(decideCompactionBackstop(backstopInput(700_000, { usage: undefined })), { kind: "no-usage" });
+	assert.deepEqual(decideCompactionBackstop(backstopInput(700_000, { usage: { tokens: 700_000, contextWindow: 0 } })), { kind: "no-usage" });
+	assert.deepEqual(decideCompactionBackstop(backstopInput(700_000, { usage: { tokens: 700_000, contextWindow: Number.NaN } })), { kind: "no-usage" });
+	assert.deepEqual(decideCompactionBackstop(backstopInput(700_000, { usage: { tokens: 700_000, contextWindow: 100_000.5 } })), { kind: "no-usage" });
+	assert.deepEqual(decideCompactionBackstop(backstopInput(Number.NaN)), { kind: "no-usage" });
+	assert.deepEqual(decideCompactionBackstop(backstopInput(1.5)), { kind: "below-threshold" });
+	const missingWindow = { tokens: 700_000 } as unknown as CompactionBackstopInput["usage"];
+	assert.deepEqual(decideCompactionBackstop(backstopInput(700_000, { usage: missingWindow })), { kind: "no-usage" });
+});
+
+test("the backstop leaves a session alone when you turned automatic compaction off", () => {
+	const settings = { isAutoCompactionEnabled: false, reserveTokens: DEFAULT_COMPACTION_RESERVE_TOKENS };
+	assert.deepEqual(decideCompactionBackstop(backstopInput(700_000, { settings })), { kind: "auto-compaction-disabled" });
+});
+
+test("the backstop does not start a second recovery while one runs, nor past the per-prompt limit it shares", () => {
+	assert.deepEqual(decideCompactionBackstop(backstopInput(700_000, { isRecoveryRunning: true })), { kind: "already-recovering" });
+	assert.deepEqual(decideCompactionBackstop(backstopInput(700_000, { recoveriesThisPrompt: MAX_COMPACTION_RECOVERIES_PER_PROMPT })), {
+		kind: "limit-reached",
+	});
+	assert.deepEqual(decideCompactionBackstop(backstopInput(PI_THRESHOLD, { isRecoveryRunning: true, recoveriesThisPrompt: 1 })), {
+		kind: "below-threshold",
+	});
+});
+
+test("Pi's compaction settings are read with its defaults and its per-model override", () => {
+	assert.deepEqual(readCompactionThresholdSettings(undefined, "auto/auto"), { isAutoCompactionEnabled: true, reserveTokens: 16_384 });
+	assert.deepEqual(readCompactionThresholdSettings({}, undefined), { isAutoCompactionEnabled: true, reserveTokens: 16_384 });
+	const ordinary = { compaction: { reserveTokens: 50_000 } };
+	assert.deepEqual(readCompactionThresholdSettings(ordinary, "auto/auto"), { isAutoCompactionEnabled: true, reserveTokens: 50_000 });
+	const overridden = { compaction: { reserveTokens: 50_000, modelOverrides: { "auto/auto": { reserveTokens: 400_000 } } } };
+	assert.equal(readCompactionThresholdSettings(overridden, "auto/auto").reserveTokens, 400_000);
+	assert.equal(readCompactionThresholdSettings(overridden, "gemini-app/gemini-3-pro").reserveTokens, 50_000);
+	assert.equal(readCompactionThresholdSettings(overridden, undefined).reserveTokens, 50_000);
+	assert.equal(readCompactionThresholdSettings({ compaction: { reserveTokens: 0 } }, undefined).reserveTokens, 0);
+	assert.deepEqual(readCompactionThresholdSettings({ compaction: { enabled: false } }, undefined), {
+		isAutoCompactionEnabled: false,
+		reserveTokens: 16_384,
+	});
+});
+
+test("invalid compaction settings fall back to the next level instead of failing the turn", () => {
+	for (const invalid of [-1, 1.5, "8000", null, Number.NaN]) {
+		const settings = { compaction: { reserveTokens: 50_000, modelOverrides: { "auto/auto": { reserveTokens: invalid } } } };
+		assert.equal(readCompactionThresholdSettings(settings, "auto/auto").reserveTokens, 50_000, `override ${String(invalid)}`);
+		assert.equal(readCompactionThresholdSettings({ compaction: { reserveTokens: invalid } }, undefined).reserveTokens, 16_384);
+	}
+	assert.equal(readCompactionThresholdSettings({ compaction: { enabled: "no" } }, undefined).isAutoCompactionEnabled, true);
+	assert.deepEqual(readCompactionThresholdSettings("garbage", "auto/auto"), { isAutoCompactionEnabled: true, reserveTokens: 16_384 });
+	assert.deepEqual(readCompactionThresholdSettings({ compaction: { modelOverrides: { "auto/auto": 3 } } }, "auto/auto"), {
+		isAutoCompactionEnabled: true,
+		reserveTokens: 16_384,
+	});
+});
+
+test("a failed backstop compaction names the action and how to recover by hand", () => {
+	assert.equal(
+		backstopCompactionFailedError(new Error("summarization timed out")),
+		"Auto model: compaction of the oversized context failed (summarization timed out); run /compact, then continue",
+	);
+	assert.equal(
+		backstopCompactionFailedError(new Error("")),
+		"Auto model: compaction of the oversized context failed (unknown error); run /compact, then continue",
+	);
 });

@@ -55,7 +55,7 @@ test("implementers keep the stream they built, take free streams in order, and n
 	assert.deepEqual(created, ["implementer-3"]);
 });
 
-test("a single-stream plan reuses the first implementer of the session", () => {
+test("a single-stream change round reuses the first implementer of the run", () => {
 	const crew: ImplementerSeat[] = [{ role: "implementer", stream: "", sessionPath: "/s/1" }];
 	const seats = assignStreams(parseWorkStreams("# Fix"), crew, () => assert.fail("no new session expected"));
 	assert.deepEqual(seats, [{ role: "implementer", stream: "", sessionPath: "/s/1" }]);

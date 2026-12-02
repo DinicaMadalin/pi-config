@@ -17,6 +17,8 @@ type Handler = (...args: any[]) => unknown;
 type VirtualModel = { route: (request: any, ctx: any) => Promise<any> | any };
 interface FakePi {
 	on: (event: string, handler: Handler) => void;
+	getSettings: () => unknown;
+	sendMessage: (message: { customType: string; content: string; display: boolean }, options?: { triggerTurn?: boolean }) => void;
 	registerVirtualModel: (_model: unknown) => void;
 	registerCommand: (name: string, command: { handler: Handler }) => void;
 	registerTool: (_tool: unknown) => void;
@@ -97,14 +99,22 @@ function setup(classification: { taskKind: string; tier?: string } = { taskKind:
 	const entries: Array<{ type: string; data?: any }> = [];
 	const decisions: Array<{ type: string; data: any }> = [];
 	const sentMessages: string[] = [];
+	const notifications: Array<{ message: string; level: string }> = [];
+	const compactionCalls: Array<{ onComplete: () => void; onError: (error: Error) => void }> = [];
+	let settings: unknown = {};
+	let contextUsage: unknown;
+	let failingEntryStatus: string | undefined;
 	let classifierCalls = 0;
 	let virtualModel: VirtualModel | undefined;
 	const pi: FakePi = {
 		on(event, handler) { handlers.set(event, [...(handlers.get(event) ?? []), handler]); },
+		getSettings() { return settings; },
+		sendMessage(message) { sentMessages.push(message.content); },
 		registerVirtualModel(model) { virtualModel = model as VirtualModel; },
 		registerCommand(name, command) { commands.set(name, command); },
 		registerTool() {},
 		appendEntry(type, data) {
+			if (failingEntryStatus !== undefined && (data as any)?.status === failingEntryStatus) throw new Error(`cannot write ${failingEntryStatus} entry`);
 			entries.push({ type, data });
 			if (type === ROUTE_DECISION_ENTRY_TYPE) decisions.push({ type, data });
 		},
@@ -117,6 +127,8 @@ function setup(classification: { taskKind: string; tier?: string } = { taskKind:
 		cwd: process.cwd(),
 		model: { provider: "auto", id: "auto" },
 		hasUI: false,
+		getContextUsage: () => contextUsage,
+		compact(callbacks: { onComplete: () => void; onError: (error: Error) => void }) { compactionCalls.push(callbacks); },
 		modelRegistry: {
 			getAvailable: () => available,
 			findOfType: () => ({ provider: "typesafe", id: "jev-latest" }),
@@ -136,7 +148,7 @@ function setup(classification: { taskKind: string; tier?: string } = { taskKind:
 		sessionManager: { getBranch: () => branch },
 		isIdle: () => true,
 		hasPendingMessages: () => false,
-		ui: { notify() {} },
+		ui: { notify(message: string, level: string) { notifications.push({ message, level }); } },
 	};
 	return {
 		async initialize() { (await bundledExtension())(pi); },
@@ -148,6 +160,11 @@ function setup(classification: { taskKind: string; tier?: string } = { taskKind:
 		decisions,
 		entries,
 		sentMessages,
+		notifications,
+		compactionCalls,
+		setSettings(value: unknown) { settings = value; },
+		setContextUsage(value: unknown) { contextUsage = value; },
+		failEntryWithStatus(status: string | undefined) { failingEntryStatus = status; },
 		classifierCalls: () => classifierCalls,
 	};
 }
@@ -311,6 +328,135 @@ test("a premature design finish gets one reminder and persists a task-scoped gua
 	assert.ok(result.entries.some((entry: any) => entry.type === "custom" && entry.customType === DESIGN_REMINDER_ENTRY_TYPE));
 	harness.branch.push(result.entries.find((entry: any) => entry.type === "custom"));
 	assert.equal(await handler?.(event, harness.context), undefined);
+});
+
+test("the context backstop manually compacts an oversized non-auto model turn and continues once", async () => {
+	const harness = setup();
+	await harness.initialize();
+	harness.context.model = preferredStandardModel;
+	harness.context.hasUI = true;
+	harness.setContextUsage({ tokens: 99_000, contextWindow: 100_000 });
+	const turnEnd = harness.handler("turn_end");
+	const event = { outcome: "completed", toolResults: [{}], entries: [] };
+
+	assert.equal(await turnEnd?.(event, harness.context), undefined);
+	assert.equal(harness.compactionCalls.length, 1);
+	assert.deepEqual(harness.entries.at(-1), { type: "auto-model-compaction-recovery", data: { status: "compacting" } });
+	assert.deepEqual(harness.notifications.at(-1), {
+		message: "Auto model: the context holds 99000 of 100000 tokens, past the compaction threshold of 83616; compacting the session, then continuing",
+		level: "warning",
+	});
+
+	harness.compactionCalls[0].onComplete();
+	assert.deepEqual(harness.entries.at(-1), { type: "auto-model-compaction-recovery", data: { status: "continued" } });
+	assert.equal(harness.sentMessages.at(-1), "The session was compacted because the conversation grew past the context limit. Continue the task where you left off. Do not repeat work that is already done.");
+
+	await turnEnd?.(event, harness.context);
+	assert.equal(harness.compactionCalls.length, 1, "the shared per-prompt limit prevents another compaction");
+});
+
+test("the context backstop reports a failed manual compaction and does not restart the turn", async () => {
+	const harness = setup();
+	await harness.initialize();
+	harness.context.model = preferredStandardModel;
+	harness.context.hasUI = true;
+	harness.setContextUsage({ tokens: 99_000, contextWindow: 100_000 });
+	const turnEnd = harness.handler("turn_end");
+	const event = { outcome: "completed", toolResults: [{}], entries: [] };
+
+	await turnEnd?.(event, harness.context);
+	harness.compactionCalls[0].onError(new Error("compaction timed out"));
+	assert.deepEqual(harness.entries.at(-1), {
+		type: "auto-model-compaction-recovery",
+		data: { status: "failed", reason: "Auto model: compaction of the oversized context failed (compaction timed out); run /compact, then continue" },
+	});
+	assert.deepEqual(harness.notifications.at(-1), {
+		message: "Auto model: compaction of the oversized context failed (compaction timed out); run /compact, then continue",
+		level: "error",
+	});
+	assert.equal(harness.sentMessages.length, 0);
+});
+
+test("a synchronous compaction error is reported and allows a later prompt to retry", async () => {
+	const harness = setup();
+	await harness.initialize();
+	harness.context.model = preferredStandardModel;
+	harness.context.hasUI = true;
+	harness.setContextUsage({ tokens: 99_000, contextWindow: 100_000 });
+	harness.context.compact = () => { throw new Error("compaction setup failed"); };
+	const turnEnd = harness.handler("turn_end");
+
+	await turnEnd?.({ outcome: "completed", toolResults: [{}], entries: [] }, harness.context);
+	assert.deepEqual(harness.entries.at(-1), {
+		type: "auto-model-compaction-recovery",
+		data: { status: "failed", reason: "Auto model: compaction of the oversized context failed (compaction setup failed); run /compact, then continue" },
+	});
+	assert.deepEqual(harness.notifications.at(-1), {
+		message: "Auto model: compaction of the oversized context failed (compaction setup failed); run /compact, then continue",
+		level: "error",
+	});
+
+	await harness.handler("input")?.({ text: "new prompt", source: "interactive" }, harness.context);
+	await turnEnd?.({ outcome: "completed", toolResults: [{}], entries: [] }, harness.context);
+	assert.equal(harness.entries.filter((entry) => entry.data?.status === "failed").length, 2);
+});
+
+test("an error while continuing after compaction is reported and the backstop can run again", async () => {
+	const harness = setup();
+	await harness.initialize();
+	harness.context.model = preferredStandardModel;
+	harness.context.hasUI = true;
+	harness.setContextUsage({ tokens: 99_000, contextWindow: 100_000 });
+	harness.context.compact = (callbacks: { onComplete: () => void; onError: (error: Error) => void }) => {
+		harness.compactionCalls.push(callbacks);
+		try { callbacks.onComplete(); } catch (error) { callbacks.onError(error as Error); }
+	};
+	harness.failEntryWithStatus("continued");
+	const turnEnd = harness.handler("turn_end");
+	const event = { outcome: "completed", toolResults: [{}], entries: [] };
+
+	await turnEnd?.(event, harness.context);
+	assert.deepEqual(harness.entries.at(-1), {
+		type: "auto-model-compaction-recovery",
+		data: { status: "failed", reason: "Auto model: compaction of the oversized context failed (cannot write continued entry); run /compact, then continue" },
+	});
+	assert.deepEqual(harness.notifications.at(-1), {
+		message: "Auto model: compaction of the oversized context failed (cannot write continued entry); run /compact, then continue",
+		level: "error",
+	});
+
+	harness.failEntryWithStatus(undefined);
+	await harness.handler("input")?.({ text: "new prompt", source: "interactive" }, harness.context);
+	await turnEnd?.(event, harness.context);
+	assert.equal(harness.compactionCalls.length, 2, "the running flag was cleared, so a later prompt compacts again");
+});
+
+test("after a successful backstop compaction a later prompt can compact again", async () => {
+	const harness = setup();
+	await harness.initialize();
+	harness.context.model = preferredStandardModel;
+	harness.setContextUsage({ tokens: 99_000, contextWindow: 100_000 });
+	const turnEnd = harness.handler("turn_end");
+	const event = { outcome: "completed", toolResults: [{}], entries: [] };
+
+	await turnEnd?.(event, harness.context);
+	harness.compactionCalls[0].onComplete();
+	await harness.handler("input")?.({ text: "new prompt", source: "interactive" }, harness.context);
+	await turnEnd?.(event, harness.context);
+	assert.equal(harness.compactionCalls.length, 2, "the running flag was cleared, so a later prompt compacts again");
+});
+
+test("the context backstop skips below-threshold and final turns", async () => {
+	const harness = setup();
+	await harness.initialize();
+	harness.context.model = preferredStandardModel;
+	harness.setContextUsage({ tokens: 83_616, contextWindow: 100_000 });
+	const turnEnd = harness.handler("turn_end");
+	await turnEnd?.({ outcome: "completed", toolResults: [{}], entries: [] }, harness.context);
+	harness.setContextUsage({ tokens: 99_000, contextWindow: 100_000 });
+	await turnEnd?.({ outcome: "completed", toolResults: [], entries: [] }, harness.context);
+	assert.equal(harness.compactionCalls.length, 0);
+	assert.equal(harness.entries.some((entry) => entry.type === "auto-model-compaction-recovery"), false);
 });
 
 test("a design blocker and an existing handoff do not trigger the initial-design reminder", async () => {

@@ -2,8 +2,8 @@
  * Work streams: the parts of an agreed plan that separate implementers build in parallel, in the same folder.
  * The planner splits the work in a "## Work streams" section, one "### <name>" subsection per stream with the
  * files it owns and what to do there. A plan without the section is one stream.
- * The implementers stay with the planner's session: a later plan's streams go to the implementers that built the
- * stream of that name before (else in order), so each keeps its context. Pure, so it can be unit tested.
+ * Within a run, a changed plan's streams go to the implementers that built the stream of that name before (else in
+ * order), so each keeps its context. Every new run starts fresh implementer sessions. Pure, so it can be unit tested.
  */
 
 import type { DifficultyTier } from "../auto-model/difficulty-tiers.ts";
@@ -29,7 +29,7 @@ export const STRONG_MODEL_MARKER = "(needs a strong model)";
 
 const WHOLE_PLAN_STREAM: WorkStream = { name: "", text: "", needsStrongModel: false };
 
-/** An implementer of the planner's session: its stream in the current plan and its session file. */
+/** An implementer assigned to one work stream in a run, and the session file that run owns. */
 export interface ImplementerSeat {
 	role: ImplementerRole;
 	stream: string;
@@ -88,8 +88,8 @@ export function tooManyStreamsWarning(plan: string): string | undefined {
 }
 
 /**
- * Which implementer builds which stream: one that built a stream of the same name keeps it, the others take
- * the free implementers in order; streams left over get a new implementer (newSession makes its session).
+ * Which implementer in this run builds each stream: one that built a stream of the same name keeps it, the others
+ * take the free implementers in order; streams left over get a new implementer (newSession makes its session).
  * The result is in stream order.
  */
 export function assignStreams(

@@ -5,7 +5,6 @@ import {
 	canPlannerEditFiles,
 	type FeatureWork,
 	featureWorkOf,
-	findCrew,
 	findPlannerWorkflowState,
 	findWorkflowState,
 	mergeReviews,
@@ -246,17 +245,9 @@ test("the planner's own session keeps its run, including an interrupted one", ()
 	assert.equal(findPlannerWorkflowState(entries).phase, "implement");
 });
 
-test("the session's crew is the implementers of its latest run, also from states written before parallel implementers", () => {
+test("a state written before parallel implementers reads as one implementer seat", () => {
 	const legacy = stateEntry({ phase: "implement", ...work, implementerSession: "/s/old.jsonl" });
-	assert.deepEqual(findCrew([legacy]), [{ role: "implementer", stream: "", sessionPath: "/s/old.jsonl" }]);
 	assert.deepEqual(findWorkflowState([legacy]), { phase: "implement", ...work, implementers: [{ role: "implementer", stream: "", sessionPath: "/s/old.jsonl" }] });
-	const two = [
-		{ role: "implementer", stream: "API", sessionPath: "/s/1.jsonl" },
-		{ role: "implementer-2", stream: "Tests", sessionPath: "/s/2.jsonl" },
-	];
-	const entries = [legacy, stateEntry({ phase: "fix", ...work, implementers: two }), stateEntry({ phase: "idle" })];
-	assert.deepEqual(findCrew(entries), two);
-	assert.deepEqual(findCrew([stateEntry({ phase: "plan", task: "x" })]), []);
 });
 
 test("each implementer gets its own section of the planner's fix steps", () => {

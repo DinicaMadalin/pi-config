@@ -3,8 +3,8 @@
  * and one expert-tier reviewer is a subagent process, the planner
  * stays in your session. Moves the run along when every subagent of a stage is done, sends the implementers'
  * questions to the planner one at a time and each answer back to the one that asked, applies plan changes, lets
- * you stop, restart or message each agent, and posts a report when the run ends. The implementers stay with the
- * planner's session: its next run gives them their next work, so they keep their context.
+ * you stop, restart or message each agent, and posts a report when the run ends. Each run starts its implementers
+ * in new sessions, because the brief carries the plan and design and an earlier issue's history only adds noise and cost.
  */
 import { randomUUID } from "node:crypto";
 import { existsSync } from "node:fs";
@@ -77,8 +77,6 @@ export interface PlannerSeat {
 	/** Stages stored since the current phase began; a resumed review keeps the verdicts it already has. */
 	currentStageRecords(): StageRecord[];
 	readPlan(planPath: string): string | undefined;
-	/** The implementers of the session's earlier runs, to give them the next work. */
-	crew(): ImplementerSeat[];
 	ruleFiles(): Promise<string[]>;
 	/** "+120 −8 in 5 files" since the base commit, or undefined when it cannot be counted. */
 	describeChanges(baseCommit: string | undefined): Promise<string | undefined>;
@@ -223,13 +221,13 @@ export class BuildOrchestrator {
 	}
 
 	/**
-	 * Plan agreed: one implementer per work stream starts on its brief, with the planner's session left as it is.
-	 * Implementers of the session's earlier runs build their streams again, with their context.
+	 * Plan agreed: one implementer per work stream starts on its brief in a newly created session, with the planner's
+	 * session left as it is. Earlier issues' history is not reused because the brief carries the plan and design and
+	 * older context only adds noise and cost.
 	 */
 	startImplementation(work: FeatureWork, plan: string, briefFor: (assignment: StreamAssignment | undefined) => string): void {
 		const implementState: DelegatedState = { phase: "implement", ...work };
-		const crew = this.seat.crew().filter((seat) => existsSync(seat.sessionPath));
-		const state: DelegatedState = { ...implementState, implementers: this.assignCrew(implementState, crew, plan) };
+		const state: DelegatedState = { ...implementState, implementers: this.assignCrew(implementState, [], plan) };
 		this.implementationBriefFor = briefFor;
 		this.beginDesign(state, plan);
 	}

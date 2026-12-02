@@ -126,14 +126,20 @@ type Lifecycle = "starting" | "ready" | "ended";
 export interface HelperTurn {
 	hasAnswer: boolean;
 	stopReason?: string;
+	/** auto-model wrote `compacting` during this turn and has not yet written `continued` or `failed`. */
+	isAwaitingCompactionRecovery?: true;
 }
 
 export function advanceHelperTurn(turn: HelperTurn | undefined, step: SessionStep): HelperTurn | undefined {
 	if (!turn) return undefined;
-	if (step.kind === "answer") return { hasAnswer: true, stopReason: step.stopReason };
-	if (step.kind === "compaction-recovery" && step.status === "compacting") return { hasAnswer: false };
-	if (step.kind === "compaction-recovery" && step.status === "failed") return { hasAnswer: true, stopReason: "error" };
-	return turn;
+	if (step.kind === "answer") {
+		if (step.stopReason === "aborted" && turn.isAwaitingCompactionRecovery) return turn;
+		return { hasAnswer: true, stopReason: step.stopReason };
+	}
+	if (step.kind !== "compaction-recovery") return turn;
+	if (step.status === "compacting") return { hasAnswer: false, isAwaitingCompactionRecovery: true };
+	if (step.status === "failed") return { hasAnswer: true, stopReason: "error" };
+	return turn.isAwaitingCompactionRecovery ? { hasAnswer: false } : turn;
 }
 
 export class HerdrSubagent implements Subagent {

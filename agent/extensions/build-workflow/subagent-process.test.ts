@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
 import { COMPACTION_RECOVERY_ENTRY_TYPE } from "../auto-model/compaction-recovery.ts";
-import { readCompactionRecoveryStatus, SubagentProcess } from "./subagent-process.ts";
+import { isSettleHeldForCompactionRecovery, readCompactionRecoveryStatus, SubagentProcess } from "./subagent-process.ts";
 
 function sessionFile(t: TestContext, entries: readonly unknown[]): string {
 	const folder = mkdtempSync(join(tmpdir(), "subagent-recovery-"));
@@ -146,4 +146,72 @@ test("a failed compression settle stays working until recovery fails or the cont
 		{ answer: "failed response", aborted: false },
 		{ answer: "recovered response", aborted: false },
 	]);
+});
+
+test("a settle is held only while a compaction recovery since the run started is compacting", () => {
+	const aborted = { isAborted: true, lastStopReason: "toolUse" };
+	const failed = { isAborted: false, lastStopReason: "error" };
+	const answered = { isAborted: false, lastStopReason: "stop" };
+	assert.equal(isSettleHeldForCompactionRecovery(aborted, "compacting"), true, "the backstop aborted the run to compact");
+	assert.equal(isSettleHeldForCompactionRecovery(failed, "compacting"), true, "the preflight recovery, unchanged");
+	assert.equal(isSettleHeldForCompactionRecovery(answered, "compacting"), false);
+	assert.equal(isSettleHeldForCompactionRecovery({ isAborted: false, lastStopReason: undefined }, "compacting"), false);
+	for (const settlement of [aborted, failed, answered]) {
+		assert.equal(isSettleHeldForCompactionRecovery(settlement, undefined), false);
+		assert.equal(isSettleHeldForCompactionRecovery(settlement, "continued"), false);
+		assert.equal(isSettleHeldForCompactionRecovery(settlement, "failed"), false);
+	}
+});
+
+test("a run aborted by the compaction backstop stays working until the recovery fails or the continued turn settles", (t) => {
+	const path = sessionFile(t, [{ type: "session", version: 3 }]);
+	const { process, settlements, handleRecord } = createSubagentProcessWithSettlements(path);
+	handleRecord({ type: "agent_start" });
+	handleRecord({
+		type: "message_end",
+		message: { role: "assistant", stopReason: "toolUse", content: [{ type: "text", text: "checking git status" }] },
+	});
+	writeFileSync(path, `${JSON.stringify(recoveryEntry({ status: "compacting" }))}\n`, { flag: "a" });
+	handleRecord({ type: "agent_settled", aborted: true });
+	assert.deepEqual(settlements, []);
+	assert.equal(process.isWorking, true);
+
+	writeFileSync(path, `${JSON.stringify(recoveryEntry({ status: "continued" }))}\n`, { flag: "a" });
+	handleRecord({ type: "agent_start" });
+	handleRecord({
+		type: "message_end",
+		message: { role: "assistant", stopReason: "stop", content: [{ type: "text", text: "IMPLEMENTATION: done" }] },
+	});
+	handleRecord({ type: "agent_settled", aborted: false });
+	assert.deepEqual(settlements, [{ answer: "IMPLEMENTATION: done", aborted: false }]);
+	assert.equal(process.isWorking, false);
+});
+
+test("a run aborted for compaction whose recovery fails settles with the last answer, not as aborted", (t) => {
+	const path = sessionFile(t, [{ type: "session", version: 3 }]);
+	const { process, settlements, handleRecord } = createSubagentProcessWithSettlements(path);
+	handleRecord({ type: "agent_start" });
+	handleRecord({
+		type: "message_end",
+		message: { role: "assistant", stopReason: "toolUse", content: [{ type: "text", text: "checking git status" }] },
+	});
+	writeFileSync(path, `${JSON.stringify(recoveryEntry({ status: "compacting" }))}\n`, { flag: "a" });
+	handleRecord({ type: "agent_settled", aborted: true });
+	assert.deepEqual(settlements, []);
+	handleRecord({ type: "entry_appended", entry: recoveryEntry({ status: "failed", reason: "compaction failed" }) });
+	assert.deepEqual(settlements, [{ answer: "checking git status", aborted: false }]);
+	assert.equal(process.isWorking, false);
+});
+
+test("an aborted run with no compacting entry since it started settles at once as aborted", (t) => {
+	const path = sessionFile(t, [{ type: "session", version: 3 }, recoveryEntry({ status: "compacting" })]);
+	const { process, settlements, handleRecord } = createSubagentProcessWithSettlements(path);
+	handleRecord({ type: "agent_start" });
+	handleRecord({
+		type: "message_end",
+		message: { role: "assistant", stopReason: "aborted", content: [{ type: "text", text: "stopped" }] },
+	});
+	handleRecord({ type: "agent_settled", aborted: true });
+	assert.deepEqual(settlements, [{ answer: "stopped", aborted: true }]);
+	assert.equal(process.isWorking, false);
 });

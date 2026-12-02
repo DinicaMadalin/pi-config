@@ -91,8 +91,8 @@ export interface FeatureWork {
 	/** The issue /build posted the plan's public summary to; the agents read only its later comments. */
 	planIssue?: TrackedIssue;
 	/**
-	 * The implementers, one per work stream of the plan, with their session files: a reload resumes them with
-	 * their context, and later runs of the planner's session reuse them.
+	 * The implementers, one per work stream of the plan, with their session files: they last for this run only;
+	 * a reload, fix rounds and change rounds resume them.
 	 */
 	implementers?: ImplementerSeat[];
 	reviewerSessions?: Partial<Record<ReviewerVendor, string>>;
@@ -256,17 +256,6 @@ export function findPlannerWorkflowState(branchEntries: readonly SessionEntryLik
 	if (!isSubagentSession) return findWorkflowState(branchEntries);
 	const hasPlannerRun = states.some((state) => state?.phase === "plan" || state?.phase === "awaiting-implementation");
 	return hasPlannerRun ? findWorkflowState(branchEntries) : IDLE_WORKFLOW;
-}
-
-/** The implementers of the session's latest run; a new run or a changed plan gives them their next work. */
-export function findCrew(branchEntries: readonly SessionEntryLike[]): ImplementerSeat[] {
-	for (let index = branchEntries.length - 1; index >= 0; index--) {
-		const entry = branchEntries[index];
-		if (entry.type !== "custom" || entry.customType !== WORKFLOW_STATE_ENTRY_TYPE) continue;
-		const state = parseWorkflowState(entry.data);
-		if (state && "implementers" in state && state.implementers) return state.implementers;
-	}
-	return [];
 }
 
 

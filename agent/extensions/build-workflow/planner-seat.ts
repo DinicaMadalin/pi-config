@@ -12,7 +12,6 @@ import { loadWorkChanges } from "./work-changes.ts";
 import { RUN_FINISHED_REPLY_PROMPT } from "./workflow-prompts.ts";
 import {
 	BUILD_STAGE_ENTRY_TYPE,
-	findCrew,
 	REPORT_MESSAGE_TYPE,
 	type StageRecord,
 	stageRecordsSince,
@@ -56,7 +55,6 @@ export function createPlannerSeat(session: PlannerSession, finish: (next: Workfl
 			return stageRecordsSince(branch(), (state) => state.phase !== phase);
 		},
 		readPlan: (planPath) => session.readPlan(planPath),
-		crew: () => findCrew(branch()),
 		ruleFiles: () => findRuleFiles(session.run, session.workDir),
 		describeChanges: async (baseCommit) => {
 			if (!baseCommit) return undefined;

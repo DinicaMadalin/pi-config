@@ -69,7 +69,10 @@ test("compaction recovery: a failed answer followed by compacting is not final, 
 	const failedAnswer = readSessionStep(JSON.stringify({ type: "message", message: { role: "assistant", stopReason: "error", content: [] } }));
 	const afterAnswer = advanceHelperTurn({ hasAnswer: false }, failedAnswer);
 	assert.deepEqual(afterAnswer, { hasAnswer: true, stopReason: "error" });
-	assert.deepEqual(advanceHelperTurn(afterAnswer, { kind: "compaction-recovery", status: "compacting" }), { hasAnswer: false });
+	assert.deepEqual(advanceHelperTurn(afterAnswer, { kind: "compaction-recovery", status: "compacting" }), {
+		hasAnswer: false,
+		isAwaitingCompactionRecovery: true,
+	});
 });
 
 test("compaction recovery: a failed recovery makes the turn final; continued waits for the next answer", () => {
@@ -78,6 +81,25 @@ test("compaction recovery: a failed recovery makes the turn final; continued wai
 	assert.equal(advanceHelperTurn(waiting, { kind: "compaction-recovery", status: "continued" }), waiting);
 	const answer = readSessionStep(JSON.stringify({ type: "message", message: { role: "assistant", stopReason: "stop", content: [] } }));
 	assert.deepEqual(advanceHelperTurn(waiting, answer), { hasAnswer: true, stopReason: "stop" });
+});
+
+test("compaction backstop: the run's abort while compacting is not final; continued waits and failed settles", () => {
+	const aborted = readSessionStep(JSON.stringify({ type: "message", message: { role: "assistant", stopReason: "aborted", content: [] } }));
+	const toolUse = advanceHelperTurn({ hasAnswer: false }, readSessionStep(JSON.stringify({ type: "message", message: { role: "assistant", stopReason: "toolUse", content: [] } })));
+	const compacting = advanceHelperTurn(toolUse, { kind: "compaction-recovery", status: "compacting" });
+	assert.deepEqual(compacting, { hasAnswer: false, isAwaitingCompactionRecovery: true });
+	assert.equal(advanceHelperTurn(compacting, aborted), compacting);
+	assert.deepEqual(advanceHelperTurn(compacting, { kind: "compaction-recovery", status: "continued" }), { hasAnswer: false });
+	assert.deepEqual(advanceHelperTurn(compacting, { kind: "compaction-recovery", status: "failed" }), { hasAnswer: true, stopReason: "error" });
+	const answer = readSessionStep(JSON.stringify({ type: "message", message: { role: "assistant", stopReason: "stop", content: [] } }));
+	assert.deepEqual(advanceHelperTurn(compacting, answer), { hasAnswer: true, stopReason: "stop" });
+});
+
+test("an aborted answer with no compacting step in the turn is final, as before", () => {
+	const aborted = readSessionStep(JSON.stringify({ type: "message", message: { role: "assistant", stopReason: "aborted", content: [] } }));
+	assert.deepEqual(advanceHelperTurn({ hasAnswer: false }, aborted), { hasAnswer: true, stopReason: "aborted" });
+	const afterContinued = advanceHelperTurn({ hasAnswer: false, isAwaitingCompactionRecovery: true }, { kind: "compaction-recovery", status: "continued" });
+	assert.deepEqual(advanceHelperTurn(afterContinued, aborted), { hasAnswer: true, stopReason: "aborted" });
 });
 
 test("compaction recovery: without a turn in progress every step leaves it absent, and other steps keep the turn", () => {

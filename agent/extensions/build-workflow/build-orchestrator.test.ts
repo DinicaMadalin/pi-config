@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, readFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
@@ -88,8 +88,6 @@ interface RecordedSession {
 	finished: { next: WorkflowState; summary: string }[];
 	ruleFilesGate: Deferred | undefined;
 	plan: string;
-	/** The implementers of the session's earlier runs. */
-	crew: ImplementerSeat[];
 	/** What contract cleanup reports: undefined passes, a string blocks shipping. */
 	cleanupFailure: string | undefined;
 	cleanupCalls: number;
@@ -112,7 +110,6 @@ function newRecordedSession(): RecordedSession {
 		finished: [],
 		ruleFilesGate: undefined,
 		plan: "# Add export\n\n## Goal\nCSV export",
-		crew: [],
 		cleanupFailure: undefined,
 		cleanupCalls: 0,
 		cleanupGate: undefined,
@@ -137,7 +134,6 @@ function fakeSeat(recorded: RecordedSession): PlannerSeat {
 		runStageRecords: () => recorded.stages,
 		currentStageRecords: () => recorded.stages.filter((record) => record.stage === phaseOf(recorded)),
 		readPlan: () => recorded.plan,
-		crew: () => recorded.crew,
 		ruleFiles: async () => {
 			await recorded.ruleFilesGate?.promise;
 			return ["/repo/AGENTS.md"];
@@ -186,10 +182,9 @@ function briefFor(assignment: StreamAssignment | undefined): string {
 }
 
 /** A run whose designer has not finished yet. */
-function designingRun(plan?: string, crew: ImplementerSeat[] = [], work: Partial<FeatureWork> = {}) {
+function designingRun(plan?: string, work: Partial<FeatureWork> = {}) {
 	const recorded = newRecordedSession();
 	if (plan) recorded.plan = plan;
-	recorded.crew = crew;
 	const launched: FakeSubagent[] = [];
 	const launch = (options: SubagentOptions): FakeSubagent => {
 		const subagent = new FakeSubagent(options);
@@ -208,8 +203,8 @@ function designingRun(plan?: string, crew: ImplementerSeat[] = [], work: Partial
 }
 
 /** A run past its design: the designer finished, and the implementers work. */
-function startedRun(plan?: string, crew: ImplementerSeat[] = [], work: Partial<FeatureWork> = {}) {
-	const run = designingRun(plan, crew, work);
+function startedRun(plan?: string, work: Partial<FeatureWork> = {}) {
+	const run = designingRun(plan, work);
 	run.agent("Designer").settle("Signatures, contracts and tests written.\nDESIGN: done");
 	return run;
 }
@@ -454,19 +449,40 @@ test("reviewers have no tier ceiling", async () => {
 	assert.equal(agent("Claude reviewer").maxTier, undefined);
 });
 
-test("a later run of the session gives its streams to the implementers that built them, with their sessions", () => {
+test("every run starts its implementers in new sessions, never in an earlier run's, even when the work names them", () => {
 	const first = startedRun(TWO_STREAM_PLAN);
-	const crew = implementersOf(first.recorded);
-	const reordered = TWO_STREAM_PLAN.replace("### API\nsrc/export.ts\n### Tests\ntest/export.test.ts", "### Tests\nmore tests\n### API\nmore API");
-	const second = startedRun(reordered, crew);
+	const earlierImplementers = implementersOf(first.recorded);
+	assert.ok(earlierImplementers.every((seat) => existsSync(seat.sessionPath)));
+	const second = startedRun(TWO_STREAM_PLAN, { implementers: earlierImplementers });
+	const earlierSessions = new Set(earlierImplementers.map((seat) => seat.sessionPath));
+	const implementers = implementersOf(second.recorded);
 	assert.deepEqual(
-		implementersOf(second.recorded).map((seat) => [seat.role, seat.stream, seat.sessionPath]),
+		implementers.map((seat) => [seat.role, seat.stream]),
 		[
-			["implementer-2", "Tests", crew[1].sessionPath],
-			["implementer", "API", crew[0].sessionPath],
+			["implementer", "API"],
+			["implementer-2", "Tests"],
 		],
 	);
-	assert.equal(second.agent("Implementer").sessionPath, crew[0].sessionPath);
+	for (const seat of implementers) {
+		assert.ok(!earlierSessions.has(seat.sessionPath), `${seat.role} got an earlier run's session`);
+		assert.ok(existsSync(seat.sessionPath), `${seat.role} has its new session file`);
+	}
+	assert.equal(second.agent("Implementer").sessionPath, implementers[0].sessionPath);
+});
+
+test("a fix round resumes the implementer session its run created", async () => {
+	const { orchestrator, recorded, agent } = startedRun();
+	const runSession = implementersOf(recorded)[0]?.sessionPath;
+	assert.ok(runSession);
+	agent("Implementer").settle("IMPLEMENTATION: done");
+	await settleAsync();
+	agent("Claude reviewer").settle("a.ts:3 off by one\nREVIEW_VERDICT: fix");
+	agent("OpenAI reviewer").settle("REVIEW_VERDICT: pass");
+	await settleAsync();
+	orchestrator.handlePlannerReply("1. Use <= in a.ts:3\nIMPLEMENTER_ANSWER: ready");
+	assert.ok(agent("Implementer").prompts.at(-1)?.includes("Use <= in a.ts:3"));
+	assert.equal(agent("Implementer").sessionPath, runSession);
+	assert.equal(implementersOf(recorded)[0]?.sessionPath, runSession);
 });
 
 test("a plan change that adds a work stream starts a third implementer; one that drops a stream stops its implementer", async () => {
@@ -633,7 +649,7 @@ test("without any usable reviewer model the run pauses before the review, and re
 });
 
 test("new check failures get one fix round before the review, and the reviewers see what still fails", async () => {
-	const run = startedRun(undefined, [], { checkBaseline: lintBaseline });
+	const run = startedRun(undefined, { checkBaseline: lintBaseline });
 	run.recorded.changedFiles = ["src/a.ts"];
 	run.recorded.checkRuns = [lintRun("old.ts: e1\nsrc/a.ts: e2"), lintRun("old.ts: e1\nsrc/a.ts: e2")];
 	run.agent("Implementer").settle("Added it.\nIMPLEMENTATION: done");
@@ -649,7 +665,7 @@ test("new check failures get one fix round before the review, and the reviewers 
 });
 
 test("failures already in the baseline do not hold up the review", async () => {
-	const run = startedRun(undefined, [], { checkBaseline: lintBaseline });
+	const run = startedRun(undefined, { checkBaseline: lintBaseline });
 	run.recorded.changedFiles = ["src/a.ts"];
 	run.recorded.checkRuns = [lintRun("old.ts: e1")];
 	run.agent("Implementer").settle("Added it.\nIMPLEMENTATION: done");

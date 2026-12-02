@@ -137,6 +137,18 @@ export function readCompactionRecoveryStatus(sessionPath: string, runStartByte: 
 	return undefined;
 }
 
+/** How a run of the subagent ended, as its RPC records tell. */
+export interface RunSettlement {
+	isAborted: boolean;
+	/** Stop reason of the run's last assistant message; undefined when it wrote none. */
+	lastStopReason: string | undefined;
+}
+
+export function isSettleHeldForCompactionRecovery(settlement: RunSettlement, recoveryStatus: CompactionRecoveryStatus | undefined): boolean {
+	if (recoveryStatus !== "compacting") return false;
+	return settlement.isAborted || settlement.lastStopReason === "error";
+}
+
 // A Bun-compiled binary reports its embedded entry as argv[1] ("/$bunfs/root/pi", "B:/~BUN/root/pi.exe" on
 // Windows); passed back to the binary, it is read as the first prompt and sent to the subagent.
 const BUN_EMBEDDED_ENTRY = /^(\/\$bunfs\/|[A-Z]:[\\/]~BUN[\\/])/;
@@ -209,7 +221,10 @@ export class SubagentProcess implements Subagent {
 	private runStartByte = 0;
 	private lastStopReason: string | undefined;
 	private isStopping = false;
-	/** The run settled on a compression failure while auto-model compacts; its settle is held until the recovery ends. */
+	/**
+	 * The run settled on a compression failure, or was aborted for the compaction backstop, while auto-model compacts;
+	 * its settle is held until the recovery ends.
+	 */
 	private isAwaitingCompactionRecovery = false;
 
 	constructor(options: SubagentOptions) {
@@ -343,11 +358,10 @@ export class SubagentProcess implements Subagent {
 				return;
 			}
 			case "agent_settled":
-				if (
-					record.aborted !== true &&
-					this.lastStopReason === "error" &&
-					readCompactionRecoveryStatus(this.sessionPath, this.runStartByte) === "compacting"
-				) {
+				if (isSettleHeldForCompactionRecovery(
+					{ isAborted: record.aborted === true, lastStopReason: this.lastStopReason },
+					readCompactionRecoveryStatus(this.sessionPath, this.runStartByte),
+				)) {
 					this.isAwaitingCompactionRecovery = true;
 					return;
 				}

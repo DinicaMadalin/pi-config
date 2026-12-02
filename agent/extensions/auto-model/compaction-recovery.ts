@@ -2,6 +2,9 @@
  * Compaction recovery: a context-compression proxy in front of the provider can end a turn with
  * `preflight_compress_failed` when it cannot shrink an oversized context. That is not a model failure;
  * any other model would get the same context. The session is compacted once and the turn continues.
+ * Backstop: a context-compression extension may cancel Pi's automatic compaction even for a provider whose requests
+ * never pass through it, so nobody compacts. After each turn whose reported context usage is past Pi's own
+ * compaction threshold, the session is compacted the same way and the turn continues. Both share the per-prompt limit.
  * Pure decisions and the session entry shape shared with /build; the Pi wiring lives in index.ts.
  */
 import type { AssistantMessage } from "@earendil-works/pi-ai";
@@ -17,9 +20,12 @@ export const COMPACTION_CONTINUE_MESSAGE_TYPE = "auto-model-compaction-continue"
 export const CONTINUE_AFTER_COMPACTION_PROMPT =
 	"Your previous response failed because the conversation was too large to send, so the session was compacted. " +
 	"Continue the task where you left off. Do not repeat work that is already done.";
+export const CONTINUE_AFTER_BACKSTOP_COMPACTION_PROMPT =
+	"The session was compacted because the conversation grew past the context limit. Continue the task where you left off. Do not repeat work that is already done.";
 
 /**
- * compacting: the failed response is hidden and compaction starts once the run settles.
+ * compacting: the failed response is hidden and compaction starts once the run settles; or (backstop) the context
+ * passed Pi's threshold after a turn, and the run is aborted for compaction.
  * continued: compaction finished and the turn was restarted.
  * failed: compaction failed, the run was aborted, or compression failed again; `reason` is the error shown to the user.
  */
@@ -69,6 +75,88 @@ function compressionFailureDetail(errorMessage: string): string {
 		}
 	}
 	return (firstLine || "unknown error").slice(0, 160);
+}
+
+/** Pi's built-in default for `compaction.reserveTokens`. */
+export const DEFAULT_COMPACTION_RESERVE_TOKENS = 16_384;
+
+/** Pi's automatic compaction rule for the session's model: it compacts once the context exceeds contextWindow - reserveTokens. */
+export interface CompactionThresholdSettings {
+	isAutoCompactionEnabled: boolean;
+	reserveTokens: number;
+}
+
+/** What `ctx.getContextUsage()` reports; tokens is null after a compaction until the next response reports usage. */
+export interface ContextUsageReading {
+	tokens: number | null;
+	contextWindow: number;
+}
+
+export interface CompactionBackstopInput {
+	/** undefined when Pi has no model or no context window to measure against. */
+	usage: ContextUsageReading | undefined;
+	settings: CompactionThresholdSettings;
+	recoveriesThisPrompt: number;
+	/** A compaction recovery (preflight or backstop) is pending or running now. */
+	isRecoveryRunning: boolean;
+}
+
+export type CompactionBackstopDecision =
+	| { kind: "no-usage" }
+	| { kind: "auto-compaction-disabled" }
+	| { kind: "below-threshold" }
+	| { kind: "already-recovering" }
+	| { kind: "limit-reached" }
+	| { kind: "compact"; notice: string };
+
+export function readCompactionThresholdSettings(settings: unknown, sessionModelKey: string | undefined): CompactionThresholdSettings {
+	const settingsRecord = asRecord(settings);
+	const compaction = asRecord(settingsRecord?.compaction);
+	const modelOverrides = asRecord(compaction?.modelOverrides);
+	const modelOverride = sessionModelKey ? asRecord(modelOverrides?.[sessionModelKey]) : undefined;
+	const reserveTokens = validReserveTokens(modelOverride?.reserveTokens) ??
+		validReserveTokens(compaction?.reserveTokens) ?? DEFAULT_COMPACTION_RESERVE_TOKENS;
+
+	return {
+		isAutoCompactionEnabled: compaction?.enabled !== false,
+		reserveTokens,
+	};
+}
+
+function asRecord(value: unknown): Record<string, unknown> | undefined {
+	return typeof value === "object" && value !== null && !Array.isArray(value) ? value as Record<string, unknown> : undefined;
+}
+
+function validReserveTokens(value: unknown): number | undefined {
+	return typeof value === "number" && Number.isSafeInteger(value) && value >= 0 ? value : undefined;
+}
+
+export function decideCompactionBackstop(input: CompactionBackstopInput): CompactionBackstopDecision {
+	const { usage, settings, isRecoveryRunning, recoveriesThisPrompt } = input;
+	if (
+		!usage ||
+		typeof usage.tokens !== "number" ||
+		!Number.isFinite(usage.tokens) ||
+		usage.tokens < 0 ||
+		typeof usage.contextWindow !== "number" ||
+		!Number.isSafeInteger(usage.contextWindow) ||
+		usage.contextWindow <= 0
+	) {
+		return { kind: "no-usage" };
+	}
+	if (!settings.isAutoCompactionEnabled) return { kind: "auto-compaction-disabled" };
+	const threshold = usage.contextWindow - settings.reserveTokens;
+	if (usage.tokens <= threshold) return { kind: "below-threshold" };
+	if (isRecoveryRunning) return { kind: "already-recovering" };
+	if (recoveriesThisPrompt >= MAX_COMPACTION_RECOVERIES_PER_PROMPT) return { kind: "limit-reached" };
+	return {
+		kind: "compact",
+		notice: `Auto model: the context holds ${Math.ceil(usage.tokens)} of ${usage.contextWindow} tokens, past the compaction threshold of ${threshold}; compacting the session, then continuing`,
+	};
+}
+
+export function backstopCompactionFailedError(error: Error): string {
+	return `Auto model: compaction of the oversized context failed (${error.message || "unknown error"}); run /compact, then continue`;
 }
 
 export function compactionFailedError(error: Error): string {
